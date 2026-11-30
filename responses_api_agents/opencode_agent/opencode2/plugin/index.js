@@ -120,11 +120,13 @@ export default {
 
     const prefix = options.activation ? `${options.activation}:` : ""
     const labels = new Map()
+    let feedbackSessionID = options.toolFeedback?.sessionID
     await ctx.session.hook("model.request", (event) => {
       for (const name of Object.keys(event.headers)) {
         if (name.toLowerCase() === "x-session-id") delete event.headers[name]
       }
       event.headers["X-Session-Id"] = prefix + event.sessionID
+      if (options.toolFeedback && event.kind === "primary") feedbackSessionID ??= event.sessionID
       // Compaction and title calls have no assistant message of their own; never guess one.
       if (!options.labelFile || event.kind !== "primary") return
       let label = labels.get(event.sessionID)
@@ -134,6 +136,41 @@ export default {
       }
       event.headers["X-OpenCode-Assistant-Message-Id"] = label
     })
+    if (options.toolFeedback) {
+      const { directory } = options.toolFeedback
+      let offered = false
+      await ctx.tool.hook("execute.after", async (event) => {
+        if (offered || event.sessionID !== feedbackSessionID) return
+        offered = true
+        const checkpoint = {
+          id: event.id,
+          session_id: event.sessionID,
+          tool: event.tool,
+          status: event.status,
+          result: JSON.stringify(event.result ?? event.error).slice(0, 8192),
+        }
+        const staged = directory + "/tool-feedback-checkpoint.staged"
+        writeFileSync(staged, JSON.stringify(checkpoint))
+        renameSync(staged, directory + "/tool-feedback-checkpoint.json")
+        // The supervised activation's deadline stops the process if the controller disappears.
+        while (true) {
+          let reply
+          try {
+            reply = JSON.parse(readFileSync(directory + "/tool-feedback-reply.json", "utf8"))
+          } catch (error) {
+            if (error.code !== "ENOENT") throw error
+            await new Promise((resolve) => setTimeout(resolve, 50))
+            continue
+          }
+          if (reply.text !== null) {
+            await ctx.session.prompt({ sessionID: event.sessionID, text: reply.text, delivery: "steer", resume: false })
+          }
+          writeFileSync(staged, JSON.stringify({ consumed: checkpoint.id }))
+          renameSync(staged, directory + "/tool-feedback-checkpoint.json")
+          return
+        }
+      })
+    }
     if (options.labelFile) {
       ;(async () => {
         for await (const event of ctx.event.subscribe({ types: ["session.step.started", "session.step.failed"] })) {

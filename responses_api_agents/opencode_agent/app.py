@@ -28,16 +28,16 @@ import tempfile
 from asyncio import Semaphore
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from shlex import quote
 from time import monotonic, time
 from typing import Any, ClassVar, Literal, Optional, Self
 from uuid import uuid4
 
-from fastapi import HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request
 from openai.types.responses.response import IncompleteDetails
-from pydantic import ConfigDict, Field, JsonValue, PrivateAttr, model_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, PrivateAttr, model_validator
 
 from nemo_gym.agents import (
     AGENT_OUTCOME_METADATA_KEY,
@@ -107,7 +107,9 @@ from nemo_gym.sandbox import (
     SandboxStatus,
     create_provider,
     provider_capabilities,
+    read_text,
     resolve_provider_config,
+    upload_text,
 )
 from nemo_gym.server_runtime import Activation, BaseRunRequest, BaseVerifyResponse, MCPToolAccess, RestoredAgentSession
 from nemo_gym.trajectory import (
@@ -966,6 +968,33 @@ class OpenCodeAgentVerifyResponse(BaseVerifyResponse):
     )
 
 
+TOOL_FEEDBACK_METADATA_KEY = "agent_tool_feedback"
+
+
+class ToolFeedbackRequest(BaseModel):
+    """Poll for a tool result or resolve it with text or an explicit no-op."""
+
+    model_config = ConfigDict(extra="forbid")
+    activation_id: int = Field(gt=0, strict=True)
+    checkpoint_id: str | None = Field(default=None, min_length=1, max_length=256)
+    text: str | None = Field(default=None, min_length=1, max_length=8192)
+
+    @model_validator(mode="after")
+    def validate_decision(self) -> Self:
+        if ("text" in self.model_fields_set) != (self.checkpoint_id is not None):
+            raise ValueError("A feedback reply requires both checkpoint_id and text")
+        return self
+
+
+@dataclass
+class _ToolFeedback:
+    directory: str
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    active: bool = True
+    decision: ToolFeedbackRequest | None = None
+    reply_published: bool = False
+
+
 class OpenCodeAgent(SimpleResponsesAPIAgent):
     """Run OpenCode locally or in a borrowed or agent-owned sandbox session."""
 
@@ -1025,12 +1054,67 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
     # A re-bound session renders its configuration again, with the MCP grants of the seed that re-binds it.
     rebinds_tool_accesses: ClassVar[bool] = True
     _local_setup_task: asyncio.Task[str | None] | None = PrivateAttr(default=None)
+    _tool_feedback: dict[tuple[str, int], _ToolFeedback] = PrivateAttr(default_factory=dict)
     sem: Semaphore = None
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
     def model_post_init(self, __context: Any) -> None:
         super().model_post_init(__context)
         self.sem = Semaphore(self.config.concurrency)
+
+    def setup_webserver(self) -> FastAPI:
+        app = super().setup_webserver()
+        app.post("/v1/agent_sessions/tool_feedback")(self.tool_feedback)
+        return app
+
+    async def tool_feedback(self, request: Request, body: ToolFeedbackRequest) -> dict[str, JsonValue]:
+        session_id = self._agent_session_id_from_request(request)
+        if session_id is None:
+            raise AgentSessionConflictError("Tool feedback requires the seeded agent session cookie")
+        state = self._require_agent_session(session_id)
+        assert isinstance(state, OpenCodeSandboxSession)
+        pending = self._tool_feedback.get((session_id, body.activation_id))
+        if pending is None:
+            if body.checkpoint_id is not None:
+                raise AgentSessionConflictError("Tool feedback activation is inactive")
+            return {"checkpoint": None}
+
+        sandbox = state.session.sandbox
+        directory = pending.directory
+        checkpoint_path = f"{directory}/tool-feedback-checkpoint.json"
+        async with pending.lock:
+            if body.checkpoint_id is None:
+                if not pending.active or pending.decision is not None:
+                    return {"checkpoint": None}
+                checkpoint = json.loads(await read_text(sandbox, path=checkpoint_path))
+                return {"checkpoint": checkpoint if pending.active else None}
+            if pending.decision is not None and pending.decision != body:
+                raise AgentSessionConflictError("Tool feedback checkpoint already has a reply")
+            if not pending.reply_published and pending.active:
+                checkpoint = json.loads(await read_text(sandbox, path=checkpoint_path))
+                if pending.decision == body and checkpoint and checkpoint.get("consumed") == body.checkpoint_id:
+                    return {"accepted": True}
+                if not pending.active or checkpoint is None or checkpoint.get("id") != body.checkpoint_id:
+                    raise AgentSessionConflictError("Unknown or inactive tool feedback checkpoint")
+                pending.decision = body
+                staged = f"{directory}/tool-feedback-reply.staged"
+                reply = f"{directory}/tool-feedback-reply.json"
+                await upload_text(sandbox, path=staged, text=json.dumps({"text": body.text}))
+                if pending.active:
+                    result = await sandbox.exec(f"mv -f -- {quote(staged)} {quote(reply)}", cwd="/", timeout_s=10)
+                    if result.return_code != 0 or result.error_type:
+                        raise HTTPException(502, "Failed to deliver tool feedback to OpenCode")
+                    pending.reply_published = True
+
+        while True:
+            # Read the receipt once more after activation exit, including when it ended during the previous read.
+            active = pending.active
+            checkpoint = json.loads(await read_text(sandbox, path=checkpoint_path))
+            if pending.decision == body and checkpoint and checkpoint.get("consumed") == body.checkpoint_id:
+                return {"accepted": True}
+            if not active:
+                raise AgentSessionConflictError("Tool feedback activation ended before OpenCode consumed the reply")
+            await asyncio.sleep(0.05)
 
     @property
     def _opencode2(self) -> bool:
@@ -2464,10 +2548,15 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             cleanup_confirmed=state.session.cleanup_confirmed if state.is_continuation else None,
         )
 
-    def _session_input(self, body: NeMoGymResponseCreateParamsNonStreaming) -> tuple[str, str, list[MediaFile]]:
+    def _session_input(
+        self, body: NeMoGymResponseCreateParamsNonStreaming, *, allow_tool_feedback: bool = False
+    ) -> tuple[str, str, list[MediaFile]]:
         """Return the user prompt, the system instructions and the prompt's media files."""
         # Sampling is applied to every OpenCode agent (see _session_response); other controls are rejected.
         supported = {"input", "instructions", "model", "temperature", "top_p"}
+        metadata = {AGENT_TIMEOUT_METADATA_KEY}
+        if allow_tool_feedback:
+            metadata.add(TOOL_FEEDBACK_METADATA_KEY)
         sampled = [name for name in ("temperature", "top_p") if getattr(body, name) is not None]
         for name in sampled:
             if not math.isfinite(getattr(body, name)):
@@ -2486,7 +2575,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             value = getattr(body, key)
             if key in ("stream", "background") and value is False:
                 continue
-            if key == "metadata" and value and set(value) <= {AGENT_TIMEOUT_METADATA_KEY}:
+            if key == "metadata" and value and set(value) <= metadata:
                 continue
             # Gym agents read a request's max_output_tokens as the limit for each model call (simple_agent copies it
             # into every call), and NeMo RL sets it on every row as its generation limit. OpenCode's own limit for
@@ -2621,7 +2710,10 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         self, state: AgentSessionState, body: NeMoGymResponseCreateParamsNonStreaming
     ) -> None:
         assert isinstance(state, OpenCodeSandboxSession)
-        prompt, system, media = self._session_input(body)
+        feedback = (body.metadata or {}).get(TOOL_FEEDBACK_METADATA_KEY)
+        if feedback is not None and (feedback != "first" or not state.opencode2 or state.checkpointed):
+            raise HTTPException(422, "First-tool feedback requires an OpenCode 2 continuation without Gym checkpoints")
+        prompt, system, media = self._session_input(body, allow_tool_feedback=True)
         # The base class passes this same request object to _activate_agent_session_state,
         # which reuses the result so the media are decoded once.
         state.validated_input = (body, prompt, system, media)
@@ -2642,18 +2734,26 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             _, prompt, system, media = validated
         else:
             # Another request validated after this one, so its result does not apply here.
-            prompt, system, media = self._session_input(body)
+            prompt, system, media = self._session_input(body, allow_tool_feedback=True)
         if state.system_instructions is None:
             state.system_instructions = system
         timeout = resolve_agent_timeout(body.metadata, ceiling=self.config.timeout)
         started = monotonic()
         deadline = started + timeout
         failure: BaseException | None = None
+        feedback_key: tuple[str, int] | None = None
         try:
             async with monotonic_timeout(deadline):
                 await state.prepare_activation(
                     activation_id, timeout=min(timeout, self.config.session_close_timeout_seconds)
                 )
+                if (body.metadata or {}).get(TOOL_FEEDBACK_METADATA_KEY) == "first":
+                    directory = state.session.session_dir
+                    await upload_text(
+                        state.session.sandbox, path=f"{directory}/tool-feedback-checkpoint.json", text="null"
+                    )
+                    feedback_key = (state.request.agent_session_id, activation_id)
+                    self._tool_feedback[feedback_key] = _ToolFeedback(directory)
             return await self._session_response(
                 state,
                 body,
@@ -2698,6 +2798,8 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             failure = error
             raise
         finally:
+            if feedback_key is not None:
+                self._tool_feedback.pop(feedback_key).active = False
             # execute() finishes capture before propagating cancellation. Retain
             # once here, including preparation failures and interrupted launches.
             if failure is not None:
@@ -3309,6 +3411,8 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             "taskEnvironmentFile": f"{directory}/task-env.json",
             "readyFile": f"{directory}/task-environment.ready",
         }
+        if state.is_continuation and (body.metadata or {}).get(TOOL_FEEDBACK_METADATA_KEY) == "first":
+            options["toolFeedback"] = {"directory": directory, "sessionID": state.harness_session_id}
         if sampling:
             options["sampling"] = sampling
         if mcp_servers:
