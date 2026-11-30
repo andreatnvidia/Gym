@@ -992,6 +992,7 @@ class _ToolFeedback:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     active: bool = True
     decision: ToolFeedbackRequest | None = None
+    reply_published: bool = False
 
 
 class OpenCodeAgent(SimpleResponsesAPIAgent):
@@ -1078,33 +1079,42 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 raise AgentSessionConflictError("Tool feedback activation is inactive")
             return {"checkpoint": None}
 
+        sandbox = state.session.sandbox
+        directory = pending.directory
+        checkpoint_path = f"{directory}/tool-feedback-checkpoint.json"
         async with pending.lock:
-            if not pending.active:
-                if body.checkpoint_id is None:
-                    return {"checkpoint": None}
-                raise AgentSessionConflictError("Tool feedback activation is inactive")
-            if pending.decision is not None:
-                if pending.decision == body:
-                    return {"accepted": True}
-                if body.checkpoint_id is not None:
-                    raise AgentSessionConflictError("Tool feedback checkpoint already has a reply")
-                return {"checkpoint": None}
-
-            sandbox = state.session.sandbox
-            directory = pending.directory
-            checkpoint = json.loads(await read_text(sandbox, path=f"{directory}/tool-feedback-checkpoint.json"))
             if body.checkpoint_id is None:
+                if not pending.active or pending.decision is not None:
+                    return {"checkpoint": None}
+                checkpoint = json.loads(await read_text(sandbox, path=checkpoint_path))
                 return {"checkpoint": checkpoint if pending.active else None}
-            if not pending.active or checkpoint is None or checkpoint.get("id") != body.checkpoint_id:
-                raise AgentSessionConflictError("Unknown or inactive tool feedback checkpoint")
-            staged = f"{directory}/tool-feedback-reply.staged"
-            reply = f"{directory}/tool-feedback-reply.json"
-            await upload_text(sandbox, path=staged, text=json.dumps({"text": body.text}))
-            result = await sandbox.exec(f"mv -f -- {quote(staged)} {quote(reply)}", cwd="/", timeout_s=10)
-            if result.return_code != 0 or result.error_type:
-                raise HTTPException(502, "Failed to deliver tool feedback to OpenCode")
-            pending.decision = body
-            return {"accepted": True}
+            if pending.decision is not None and pending.decision != body:
+                raise AgentSessionConflictError("Tool feedback checkpoint already has a reply")
+            if not pending.reply_published and pending.active:
+                checkpoint = json.loads(await read_text(sandbox, path=checkpoint_path))
+                if pending.decision == body and checkpoint and checkpoint.get("consumed") == body.checkpoint_id:
+                    return {"accepted": True}
+                if not pending.active or checkpoint is None or checkpoint.get("id") != body.checkpoint_id:
+                    raise AgentSessionConflictError("Unknown or inactive tool feedback checkpoint")
+                pending.decision = body
+                staged = f"{directory}/tool-feedback-reply.staged"
+                reply = f"{directory}/tool-feedback-reply.json"
+                await upload_text(sandbox, path=staged, text=json.dumps({"text": body.text}))
+                if pending.active:
+                    result = await sandbox.exec(f"mv -f -- {quote(staged)} {quote(reply)}", cwd="/", timeout_s=10)
+                    if result.return_code != 0 or result.error_type:
+                        raise HTTPException(502, "Failed to deliver tool feedback to OpenCode")
+                    pending.reply_published = True
+
+        while True:
+            # Read the receipt once more after activation exit, including when it ended during the previous read.
+            active = pending.active
+            checkpoint = json.loads(await read_text(sandbox, path=checkpoint_path))
+            if pending.decision == body and checkpoint and checkpoint.get("consumed") == body.checkpoint_id:
+                return {"accepted": True}
+            if not active:
+                raise AgentSessionConflictError("Tool feedback activation ended before OpenCode consumed the reply")
+            await asyncio.sleep(0.05)
 
     @property
     def _opencode2(self) -> bool:

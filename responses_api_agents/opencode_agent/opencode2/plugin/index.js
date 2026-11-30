@@ -165,6 +165,8 @@ export default {
           if (reply.text !== null) {
             await ctx.session.prompt({ sessionID: event.sessionID, text: reply.text, delivery: "steer", resume: false })
           }
+          writeFileSync(staged, JSON.stringify({ consumed: checkpoint.id }))
+          renameSync(staged, directory + "/tool-feedback-checkpoint.json")
           return
         }
       })

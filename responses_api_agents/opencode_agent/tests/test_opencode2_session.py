@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Sandbox sessions that run OpenCode 2 (``opencode_version: 2.x``) through the shared session lifecycle."""
 
+import asyncio
 import hashlib
 import json
 import shlex
@@ -12,6 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -59,6 +61,98 @@ def opencode2(setup):  # noqa: F811
     with patch("responses_api_agents.opencode_agent.sandbox.translate_store", translate):
         sandbox.translations = translations
         yield agent, sandbox
+
+
+@pytest.mark.parametrize("outcome", ["consumed", "consumed_at_exit", "ended", "ended_during_upload"])
+async def test_tool_feedback_requires_open_code_consumption(opencode2, outcome):
+    agent, sandbox = opencode2
+    sandbox.blocked = True
+    sandbox.events = json.dumps({**json.loads(sandbox.events), "session_id": "ses_1", "message_ids": []})
+    uploading = asyncio.Event()
+    release_upload = asyncio.Event()
+    published = asyncio.Event()
+    reading_receipt = asyncio.Event()
+    upload = sandbox.upload
+    download = sandbox.download
+    execute = sandbox.exec.side_effect
+
+    async def upload_feedback(source, destination):
+        if destination.endswith("/tool-feedback-reply.staged"):
+            uploading.set()
+            if outcome == "ended_during_upload":
+                await release_upload.wait()
+        await upload(source, destination)
+
+    async def execute_feedback(command, **kwargs):
+        if command.startswith("mv -f -- ") and command.endswith("/tool-feedback-reply.json"):
+            published.set()
+        return await execute(command, **kwargs)
+
+    async def download_feedback(source, destination):
+        await download(source, destination)
+        if published.is_set() and source.endswith("/tool-feedback-checkpoint.json"):
+            reading_receipt.set()
+
+    sandbox.upload = upload_feedback
+    sandbox.download = download_feedback
+    sandbox.exec.side_effect = execute_feedback
+    seed_request = seed().model_dump(mode="json")
+    seed_request["continuation"] = {"mode": "resume_harness_session"}
+    route = "/v1/agent_sessions/tool_feedback"
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=agent.setup_webserver()), base_url="http://gym"
+    ) as client:
+        assert (await client.post("/v1/agent_sessions", json=seed_request)).status_code == 200
+        activation = asyncio.create_task(
+            client.post(
+                "/v1/responses",
+                headers={"X-Ng-Agent-Activation": "1"},
+                json={"input": "Read the fixture", "metadata": {"agent_tool_feedback": "first"}},
+            )
+        )
+        reply = None
+        retry = None
+        try:
+            await asyncio.wait_for(sandbox.started.wait(), timeout=5)
+            checkpoint_path = f"{sandbox.directory}/tool-feedback-checkpoint.json"
+            sandbox.files[checkpoint_path] = json.dumps({"id": "first-tool"})
+            data = {"activation_id": 1, "checkpoint_id": "first-tool", "text": "Continue"}
+            reply = asyncio.create_task(client.post(route, json=data))
+            await asyncio.wait_for(uploading.wait(), timeout=5)
+            if outcome == "ended_during_upload":
+                sandbox.exited.set()
+                assert (await asyncio.wait_for(activation, timeout=5)).status_code == 200
+                release_upload.set()
+                assert (await asyncio.wait_for(reply, timeout=5)).status_code == 409
+                assert not published.is_set()
+            else:
+                await asyncio.wait_for(reading_receipt.wait(), timeout=5)
+                assert not reply.done()
+                if outcome == "consumed":
+                    retry = asyncio.create_task(client.post(route, json=data))
+                    conflict = await client.post(route, json={**data, "text": "Different feedback"})
+                    assert conflict.status_code == 409
+                    assert not retry.done()
+                    sandbox.files[checkpoint_path] = json.dumps({"consumed": "first-tool"})
+                    assert (await asyncio.wait_for(reply, timeout=5)).json() == {"accepted": True}
+                    assert (await asyncio.wait_for(retry, timeout=5)).json() == {"accepted": True}
+                elif outcome == "consumed_at_exit":
+                    sandbox.files[checkpoint_path] = json.dumps({"consumed": "first-tool"})
+                    sandbox.exited.set()
+                    assert (await asyncio.wait_for(activation, timeout=5)).status_code == 200
+                    assert (await asyncio.wait_for(reply, timeout=5)).json() == {"accepted": True}
+                else:
+                    sandbox.exited.set()
+                    assert (await asyncio.wait_for(activation, timeout=5)).status_code == 200
+                    assert (await asyncio.wait_for(reply, timeout=5)).status_code == 409
+        finally:
+            release_upload.set()
+            sandbox.exited.set()
+            await asyncio.gather(*(task for task in (activation, reply, retry) if task), return_exceptions=True)
+            await client.post(
+                "/v1/agent_sessions/close",
+                json={key: seed_request[key] for key in ("agent_session_id", "episode_id")},
+            )
 
 
 async def test_a_session_installs_the_pinned_release_and_runs_opencode_2_standalone(opencode2):
